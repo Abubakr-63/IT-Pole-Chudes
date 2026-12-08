@@ -25,7 +25,7 @@ jobs:
       - name: Generate 129 Russian recordings
         run: |
           python - <<'PY'
-          import json, pathlib, subprocess, torch, wave, re
+          import json, pathlib, subprocess, torch, wave, re, array
           torch.set_num_threads(4)
           model_file = 'silero-v5_5_ru.pt'
           torch.hub.download_url_to_file('https://models.silero.ai/models/tts/ru/v5_5_ru.pt', model_file)
@@ -39,7 +39,7 @@ jobs:
               assert re.fullmatch(r'[a-z0-9_]+', key)
               audio = model.apply_tts(text=text, speaker='eugene', sample_rate=24000)
               assert audio.numel() > 2400 and torch.isfinite(audio).all()
-              pcm = (audio.detach().cpu().clamp(-1,1)*32767).to(torch.int16).numpy().tobytes()
+              pcm = array.array('h', (audio.detach().cpu().clamp(-1,1)*32767).to(torch.int16).flatten().tolist()).tobytes()
               with wave.open('temp.wav','wb') as wav:
                   wav.setnchannels(1)
                   wav.setsampwidth(2)
