@@ -1,0 +1,77 @@
+name: Build portable offline voice V15
+on:
+  workflow_dispatch:
+  push:
+    branches: [offline-voice-v15]
+    paths:
+      - '.github/workflows/build-offline-voice.yml'
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Prepare portable runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force output/engine/python, output/engine/models | Out-Null
+          curl.exe --fail --location --retry 3 'https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip' -o python.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Python download failed' }
+          Expand-Archive python.zip output/engine/python -Force
+          python -m pip install --only-binary=:all: --target output/engine/python/Lib/site-packages 'sherpa-onnx==1.12.26' 'numpy==1.26.4'
+          if ($LASTEXITCODE -ne 0) { throw 'Dependencies failed' }
+          @('python311.zip','.', 'Lib/site-packages','import site') | Set-Content output/engine/python/python311._pth -Encoding ascii
+          $asr='sherpa-onnx-small-zipformer-ru-2024-09-18'
+          $tts='vits-piper-ru_RU-ruslan-medium'
+          curl.exe --fail --location --retry 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$asr.tar.bz2" -o asr.tar.bz2
+          if ($LASTEXITCODE -ne 0) { throw 'ASR download failed' }
+          tar -xf asr.tar.bz2 -C output/engine/models
+          if ($LASTEXITCODE -ne 0) { throw 'ASR extraction failed' }
+          curl.exe --fail --location --retry 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$tts.tar.bz2" -o tts.tar.bz2
+          if ($LASTEXITCODE -ne 0) { throw 'TTS download failed' }
+          tar -xf tts.tar.bz2 -C output/engine/models
+          if ($LASTEXITCODE -ne 0) { throw 'TTS extraction failed' }
+          Remove-Item "output/engine/models/$asr/encoder.onnx","output/engine/models/$asr/joiner.onnx" -ErrorAction SilentlyContinue
+      - name: Test actual recognition and synthesis
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import sherpa_onnx as s
+          import numpy as np
+          import wave
+          root=Path("output/engine/models").resolve()
+          a=root/"sherpa-onnx-small-zipformer-ru-2024-09-18"
+          t=root/"vits-piper-ru_RU-ruslan-medium"
+          asr=s.OfflineRecognizer.from_transducer(tokens=str(a/"tokens.txt"),encoder=str(a/"encoder.int8.onnx"),decoder=str(a/"decoder.onnx"),joiner=str(a/"joiner.int8.onnx"),num_threads=2,sample_rate=16000,feature_dim=80,decoding_method="greedy_search",provider="cpu")
+          config=s.OfflineTtsConfig(model=s.OfflineTtsModelConfig(vits=s.OfflineTtsVitsModelConfig(model=str(t/"ru_RU-ruslan-medium.onnx"),data_dir=str(t/"espeak-ng-data"),tokens=str(t/"tokens.txt")),num_threads=2,provider="cpu"))
+          assert config.validate()
+          tts=s.OfflineTts(config)
+          audio=tts.generate(text="Добрый день! Начинаем игру. Крути барабан.",sid=0,speed=1.03)
+          assert len(audio.samples)>audio.sample_rate
+          with wave.open("output/voice-demo.wav","wb") as w:
+              w.setnchannels(1); w.setsampwidth(2); w.setframerate(audio.sample_rate)
+              w.writeframes((np.clip(np.asarray(audio.samples),-1,1)*32767).astype("<i2").tobytes())
+          samples=np.asarray(audio.samples,dtype=np.float32)
+          samples=np.interp(np.arange(int(len(samples)*16000/audio.sample_rate))*audio.sample_rate/16000,np.arange(len(samples)),samples).astype(np.float32)
+          stream=asr.create_stream()
+          stream.accept_waveform(16000,samples)
+          asr.decode_stream(stream)
+          assert stream.result.text.strip()
+          print("ASR result:",ascii(stream.result.text))
+          '@ | Set-Content engine-test.py -Encoding utf8
+          & ./output/engine/python/python.exe engine-test.py
+          if ($LASTEXITCODE -ne 0) { throw 'Speech test failed' }
+          @('Sherpa-ONNX https://github.com/k2-fsa/sherpa-onnx','ASR model: sherpa-onnx-small-zipformer-ru-2024-09-18','Piper voice: ru_RU-ruslan-medium https://huggingface.co/rhasspy/piper-voices/tree/main/ru/ru_RU/ruslan/medium','Python 3.11.9 from python.org','Extract engine next to V15 EXE and worker.py. Use only for local speech.') | Set-Content output/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IT-V15-Offline-Voice-Windows-x64
+          path: output/
+          if-no-files-found: error
+          compression-level: 3
