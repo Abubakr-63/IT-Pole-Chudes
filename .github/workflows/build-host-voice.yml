@@ -1,0 +1,57 @@
+name: Build neural host voice
+on:
+  workflow_dispatch:
+  push:
+    branches: [voice-silero-v12]
+    paths:
+      - 'voice-host/**'
+      - '.github/workflows/build-host-voice.yml'
+permissions:
+  contents: read
+jobs:
+  voice:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU synthesis dependencies
+        run: |
+          python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+      - name: Generate 129 Russian recordings
+        run: |
+          python - <<'PY'
+          import json, pathlib, subprocess, torch, wave, re
+          torch.set_num_threads(4)
+          model_file = 'silero-v5_5_ru.pt'
+          torch.hub.download_url_to_file('https://models.silero.ai/models/tts/ru/v5_5_ru.pt', model_file)
+          model = torch.package.PackageImporter(model_file).load_pickle('tts_models', 'model')
+          model.to(torch.device('cpu'))
+          texts = json.loads(pathlib.Path('voice-host/voice-text.json').read_text())
+          assert len(texts) == 129
+          out = pathlib.Path('output/voice')
+          out.mkdir(parents=True)
+          for key, text in texts.items():
+              assert re.fullmatch(r'[a-z0-9_]+', key)
+              audio = model.apply_tts(text=text, speaker='eugene', sample_rate=24000)
+              assert audio.numel() > 2400 and torch.isfinite(audio).all()
+              pcm = (audio.detach().cpu().clamp(-1,1)*32767).to(torch.int16).numpy().tobytes()
+              with wave.open('temp.wav','wb') as wav:
+                  wav.setnchannels(1)
+                  wav.setsampwidth(2)
+                  wav.setframerate(24000)
+                  wav.writeframes(pcm)
+              subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i','temp.wav','-af','loudnorm=I=-19:TP=-2:LRA=7','-ar','24000','-ac','1','-b:a','64k',str(out/(key+'.mp3'))],check=True)
+              print(key, flush=True)
+          assert len(list(out.glob('*.mp3'))) == 129
+          pathlib.Path('output/VOICE-CREDITS.txt').write_text('Silero TTS v5_5_ru, speaker eugene. Source: https://github.com/snakers4/silero-models ; license: https://github.com/snakers4/silero-models/blob/master/LICENSE . Intended for noncommercial school use.\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IT-Host-Silero-Voice
+          path: output/
+          if-no-files-found: error
