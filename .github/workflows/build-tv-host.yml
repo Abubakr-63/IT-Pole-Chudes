@@ -1,0 +1,53 @@
+name: V16.1 TV Host Voice
+on:
+  workflow_dispatch:
+  push:
+    branches: [tv-host-v16-1]
+    paths: ['.github/workflows/build-tv-host.yml','voice-host/tv-phrases.json']
+permissions:
+  contents: read
+jobs:
+  recordings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install neural synthesis dependencies
+        run: |
+          python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy==1.26.4
+      - name: Generate expressive host recordings
+        run: |
+          python - <<'PY'
+          import json, pathlib, torch, wave, re, numpy as np
+          torch.set_num_threads(4)
+          torch.hub.download_url_to_file('https://models.silero.ai/models/tts/ru/v5_5_ru.pt','model.pt')
+          model=torch.package.PackageImporter('model.pt').load_pickle('tts_models','model')
+          model.to(torch.device('cpu'))
+          texts=json.loads(pathlib.Path('voice-host/tv-phrases.json').read_text())
+          assert len(texts)==52
+          out=pathlib.Path('output/voice'); out.mkdir(parents=True)
+          for key,text in texts.items():
+              assert re.fullmatch(r'[a-z0-9_]+',key)
+              audio=model.apply_tts(text=text,speaker='eugene',sample_rate=24000)
+              samples=audio.detach().cpu().numpy().reshape(-1)
+              assert len(samples)>2400 and np.isfinite(samples).all()
+              peak=float(np.max(np.abs(samples)))
+              assert peak>0.001
+              samples=samples*min(1.25,0.9/peak)
+              pcm=(np.clip(samples,-1,1)*32767).astype('<i2')
+              with wave.open(str(out/(key+'.wav')),'wb') as wav:
+                  wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(24000); wav.writeframes(pcm.tobytes())
+              print(key,round(len(samples)/24000,2),flush=True)
+          assert len(list(out.glob('*.wav')))==52
+          pathlib.Path('output/TV-PHRASES.json').write_text(json.dumps(texts,ensure_ascii=False,indent=2),encoding='utf-8')
+          pathlib.Path('output/TV-VOICE-CREDITS.txt').write_text('Silero TTS v5_5_ru, speaker eugene. https://github.com/snakers4/silero-models ; use subject to upstream model license. New original host scripts. Replace only these WAV files in the existing V16 voice directory. Keep question and mini-game recordings.\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IT-V16.1-TV-Host-Voice
+          path: output/
+          if-no-files-found: error
