@@ -1,15 +1,13 @@
-name: Build neural host voice
+name: V16 Natural Voice
 on:
   workflow_dispatch:
   push:
     branches: [voice-silero-v12]
-    paths:
-      - 'voice-host/**'
-      - '.github/workflows/build-host-voice.yml'
+    paths: ['.github/workflows/build-host-voice.yml']
 permissions:
   contents: read
 jobs:
-  voice:
+  recordings:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -17,41 +15,81 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install CPU synthesis dependencies
+      - name: Install CPU model dependencies
         run: |
           python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-      - name: Generate 129 Russian recordings
+          python -m pip install numpy==1.26.4
+      - name: Record all host phrases
         run: |
           python - <<'PY'
-          import json, pathlib, subprocess, torch, wave, re, array
+          import json, pathlib, torch, wave, re, numpy as np
           torch.set_num_threads(4)
-          model_file = 'silero-v5_5_ru.pt'
-          torch.hub.download_url_to_file('https://models.silero.ai/models/tts/ru/v5_5_ru.pt', model_file)
-          model = torch.package.PackageImporter(model_file).load_pickle('tts_models', 'model')
+          torch.hub.download_url_to_file('https://models.silero.ai/models/tts/ru/v5_5_ru.pt', 'model.pt')
+          model = torch.package.PackageImporter('model.pt').load_pickle('tts_models','model')
           model.to(torch.device('cpu'))
-          texts = json.loads(pathlib.Path('voice-host/voice-text.json').read_text())
-          assert len(texts) == 129
-          out = pathlib.Path('output/voice')
-          out.mkdir(parents=True)
-          for key, text in texts.items():
-              assert re.fullmatch(r'[a-z0-9_]+', key)
-              audio = model.apply_tts(text=text, speaker='eugene', sample_rate=24000)
-              assert audio.numel() > 2400 and torch.isfinite(audio).all()
-              pcm = array.array('h', (audio.detach().cpu().clamp(-1,1)*32767).to(torch.int16).flatten().tolist()).tobytes()
-              with wave.open('temp.wav','wb') as wav:
-                  wav.setnchannels(1)
-                  wav.setsampwidth(2)
-                  wav.setframerate(24000)
-                  wav.writeframes(pcm)
-              subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i','temp.wav','-af','loudnorm=I=-19:TP=-2:LRA=7','-ar','24000','-ac','1','-b:a','64k',str(out/(key+'.mp3'))],check=True)
-              print(key, flush=True)
-          assert len(list(out.glob('*.mp3'))) == 129
-          pathlib.Path('output/VOICE-CREDITS.txt').write_text('Silero TTS v5_5_ru, speaker eugene. Source: https://github.com/snakers4/silero-models ; license: https://github.com/snakers4/silero-models/blob/master/LICENSE . Intended for noncommercial school use.\n')
+          texts=json.loads(pathlib.Path('voice-host/voice-text.json').read_text())
+          assert len(texts)==142
+          out=pathlib.Path('output/voice'); out.mkdir(parents=True)
+          for key,text in texts.items():
+              assert re.fullmatch(r'[a-z0-9_]+',key)
+              audio=model.apply_tts(text=text,speaker='eugene',sample_rate=24000)
+              samples=audio.detach().cpu().numpy().reshape(-1)
+              assert len(samples)>2400 and np.isfinite(samples).all() and np.max(np.abs(samples))>0.001
+              pcm=(np.clip(samples,-1,1)*32767).astype('<i2')
+              with wave.open(str(out/(key+'.wav')),'wb') as wav:
+                  wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(24000); wav.writeframes(pcm.tobytes())
+              print(key,flush=True)
+          assert len(list(out.glob('*.wav')))==142
+          pathlib.Path('output/VOICE-CREDITS.txt').write_text('Silero TTS v5_5_ru, eugene. https://github.com/snakers4/silero-models . For noncommercial school use; see upstream model license.\n')
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: IT-Host-Silero-Voice
+          name: IT-V16-Natural-Voice
           path: output/
           if-no-files-found: error
+  recognition:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Prepare portable recognition engine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force output/engine/python,output/engine/models | Out-Null
+          curl.exe --fail --location --retry 2 'https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip' -o python.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Python download failed' }
+          Expand-Archive python.zip output/engine/python -Force
+          python -m pip install --only-binary=:all: --target output/engine/python/Lib/site-packages sherpa-onnx==1.12.26 numpy==1.26.4
+          if ($LASTEXITCODE -ne 0) { throw 'Dependencies failed' }
+          @('python311.zip','.', 'Lib/site-packages','import site') | Set-Content output/engine/python/python311._pth -Encoding ascii
+          $asr='sherpa-onnx-small-zipformer-ru-2024-09-18'
+          curl.exe --fail --location --retry 2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$asr.tar.bz2" -o asr.tar.bz2
+          if ($LASTEXITCODE -ne 0) { throw 'ASR download failed' }
+          tar -xf asr.tar.bz2 -C output/engine/models
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+          Remove-Item "output/engine/models/$asr/encoder.onnx","output/engine/models/$asr/joiner.onnx" -ErrorAction SilentlyContinue
+      - name: Verify model initialization
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import sherpa_onnx as s
+          import numpy as np
+          a=Path("output/engine/models/sherpa-onnx-small-zipformer-ru-2024-09-18").resolve()
+          r=s.OfflineRecognizer.from_transducer(tokens=str(a/"tokens.txt"),encoder=str(a/"encoder.int8.onnx"),decoder=str(a/"decoder.onnx"),joiner=str(a/"joiner.int8.onnx"),num_threads=2,sample_rate=16000,feature_dim=80,decoding_method="greedy_search",provider="cpu")
+          stream=r.create_stream();stream.accept_waveform(16000,np.zeros(16000,dtype=np.float32));r.decode_stream(stream)
+          print("Recognizer initialized")
+          '@ | Set-Content test.py -Encoding utf8
+          & ./output/engine/python/python.exe test.py
+          if ($LASTEXITCODE -ne 0) { throw 'Recognizer failed' }
+          'Sherpa-ONNX: https://github.com/k2-fsa/sherpa-onnx ; Python: https://python.org' | Set-Content output/ASR-CREDITS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IT-V16-Offline-Microphone
+          path: output/
+          if-no-files-found: error
+          compression-level: 3
